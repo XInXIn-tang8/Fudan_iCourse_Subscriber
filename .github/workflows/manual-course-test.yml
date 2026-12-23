@@ -1,0 +1,119 @@
+name: Manual Course Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-course-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libcairo2
+          npm ci --omit=dev
+      - name: Install speech models
+        run: |
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+      - name: Process one lecture and email the owner
+        env:
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          COURSE_IDS: ${{ secrets.COURSE_IDS }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          USE_OFFICIAL_TRANSCRIPT: '1'
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/icourse-test.log" "$RUNNER_TEMP/icourse-test-stage"' EXIT
+          if python -u - <<'PY' > "$RUNNER_TEMP/icourse-test.log" 2>&1; then
+          import os
+          import re
+          from pathlib import Path
+
+          phase_file = Path(os.environ['RUNNER_TEMP']) / 'icourse-test-stage'
+          def phase(name):
+              phase_file.write_text(name, encoding='utf-8')
+
+          phase('configuration')
+          required = ('StuId', 'UISPsw', 'UIS_TOTP_SECRET', 'COURSE_IDS',
+                      'DEEPSEEK_API_KEY', 'SMTP_EMAIL', 'SMTP_PASSWORD', 'RECEIVER_EMAIL')
+          if any(not os.environ.get(k, '').strip() for k in required):
+              raise RuntimeError('Missing required repository secret')
+          course_id = os.environ['COURSE_IDS'].strip()
+          if not re.fullmatch(r'[0-9]+', course_id):
+              raise RuntimeError('Exactly one numeric course ID is required')
+          os.environ['COURSE_IDS'] = course_id
+
+          phase('initialization')
+          import main
+          original_login = main.login_with_retry
+          original_enumerate = main._enumerate_lectures
+          original_drive = main._drive_lectures
+          original_email = main._send_email
+
+          def login_once(*args, **kwargs):
+              phase('login')
+              return original_login(max_attempts=1)
+
+          def check_session(client):
+              if not client.check_alive():
+                  raise RuntimeError('Session expired; manual review required')
+
+          def enumerate_one(client, db, reporter):
+              phase('course-enumeration')
+              lectures = original_enumerate(client, db, reporter)
+              if not lectures:
+                  raise RuntimeError('No playable lecture found')
+              return lectures[-1:]
+
+          def drive_one(*args, **kwargs):
+              phase('lecture-processing')
+              return original_drive(*args, **kwargs)
+
+          def email_one(emailer, db, reporter, email_items):
+              phase('email')
+              if not email_items:
+                  raise RuntimeError('No summary produced')
+              original_email(emailer, db, reporter, email_items)
+              if db.get_unsent_lectures():
+                  raise RuntimeError('Email delivery not confirmed by application')
+
+          main.login_with_retry = login_once
+          main._check_session = check_session
+          main._crawl_semester_catalog = lambda *args, **kwargs: None
+          main._enumerate_lectures = enumerate_one
+          main._drive_lectures = drive_one
+          main._send_email = email_one
+          main.run()
+          phase('completed')
+          PY
+            echo 'Manual test completed; check the configured recipient mailbox.'
+          else
+            stage=$(cat "$RUNNER_TEMP/icourse-test-stage" 2>/dev/null || echo initialization)
+            echo "::error::Manual test failed during $stage. Sensitive details were omitted from the public log."
+            exit 1
+          fi
