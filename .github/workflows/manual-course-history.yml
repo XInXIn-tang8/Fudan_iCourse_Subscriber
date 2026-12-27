@@ -1,0 +1,170 @@
+name: Manual Course History
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Share the single-course test's concurrency group to avoid overlapping logins.
+concurrency:
+  group: manual-course-test
+  cancel-in-progress: false
+
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libcairo2
+          npm ci --omit=dev
+      - name: Install speech models
+        run: |
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+      - name: Process all available lectures for the configured course
+        env:
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          COURSE_IDS: ${{ secrets.COURSE_IDS }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          USE_OFFICIAL_TRANSCRIPT: '1'
+        shell: bash
+        run: |
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/icourse-history.log" "$RUNNER_TEMP/icourse-history-stage"' EXIT
+          # Keep raw application logs private; only fixed stages/counts go to fd 3.
+          exec 3>&1
+          if python -u - <<'PY' > "$RUNNER_TEMP/icourse-history.log" 2>&1; then
+          import os
+          import re
+          from pathlib import Path
+
+          phase_file = Path(os.environ['RUNNER_TEMP']) / 'icourse-history-stage'
+          expected_ids = set()
+          sent_ids = set()
+          batch_size = 4
+
+          def progress(message):
+              # Call only with fixed strings and integer counters, never raw errors.
+              os.write(3, (message + '\n').encode('utf-8'))
+
+          def phase(name):
+              phase_file.write_text(name, encoding='utf-8')
+              progress('Stage: ' + name)
+
+          phase('configuration')
+          required = ('StuId', 'UISPsw', 'UIS_TOTP_SECRET', 'COURSE_IDS',
+                      'DEEPSEEK_API_KEY', 'SMTP_EMAIL', 'SMTP_PASSWORD', 'RECEIVER_EMAIL')
+          if any(not os.environ.get(k, '').strip() for k in required):
+              raise RuntimeError('Missing required repository secret')
+          course_id = os.environ['COURSE_IDS'].strip()
+          if not re.fullmatch(r'[0-9]+', course_id):
+              raise RuntimeError('Exactly one numeric course ID is required')
+          os.environ['COURSE_IDS'] = course_id
+
+          phase('initialization')
+          import main
+          original_login = main.login_with_retry
+          original_enumerate = main._enumerate_lectures
+          original_drive = main._drive_lectures
+          original_email = main._send_email
+
+          def login_once(*args, **kwargs):
+              phase('login')
+              return original_login(max_attempts=1)
+
+          def check_session(client):
+              if not client.check_alive():
+                  phase('session-expired')
+                  raise RuntimeError('Session expired; manual review required')
+
+          def enumerate_history(client, db, reporter):
+              phase('course-enumeration')
+              lectures = list(original_enumerate(client, db, reporter))
+              if not lectures:
+                  raise RuntimeError('No playable lecture found')
+              if any(str(item[0]) != course_id for item in lectures):
+                  raise RuntimeError('Unexpected course in lecture queue')
+              expected_ids.update(str(item[2]['sub_id']) for item in lectures)
+              if len(expected_ids) != len(lectures):
+                  raise RuntimeError('Unexpected duplicate lecture IDs')
+              progress(f'Eligible lectures: {len(expected_ids)}')
+              return lectures
+
+          def send_results(emailer, db, reporter, items):
+              # Only send summaries belonging to the selected course's lecture queue.
+              pending = db.get_unsent_lectures()
+              candidate_ids = {str(item['sub_id']) for item in items}
+              candidate_ids.update(str(row['sub_id']) for row in pending)
+              if candidate_ids - expected_ids or candidate_ids & sent_ids:
+                  raise RuntimeError('Unexpected email item; manual review required')
+              if not candidate_ids:
+                  return
+              phase('email')
+              original_email(emailer, db, reporter, items)
+              if db.get_unsent_lectures():
+                  raise RuntimeError('Email delivery not confirmed by application')
+              sent_ids.update(candidate_ids)
+              progress(f'Confirmed by application: {len(sent_ids)}/{len(expected_ids)}')
+
+          def drive_history(client, db, scheduler, transcriber, summarizer,
+                            reporter, all_lectures, email_items):
+              # One runner job and login; send small batches so finished work is delivered early.
+              emailer = main.Emailer()
+              for start in range(0, len(all_lectures), batch_size):
+                  phase('lecture-processing')
+                  batch = all_lectures[start:start + batch_size]
+                  items = []
+                  try:
+                      original_drive(client, db, scheduler, transcriber, summarizer,
+                                     reporter, batch, items)
+                  except Exception:
+                      send_results(emailer, db, reporter, items)
+                      phase('lecture-processing-interrupted')
+                      raise
+                  send_results(emailer, db, reporter, items)
+
+          def finish_email(emailer, db, reporter, email_items):
+              send_results(emailer, db, reporter, email_items)
+              if not expected_ids or sent_ids != expected_ids:
+                  phase('incomplete-history')
+                  raise RuntimeError('Some eligible lecture summaries were not delivered')
+
+          main.login_with_retry = login_once
+          main._check_session = check_session
+          main._crawl_semester_catalog = lambda *args, **kwargs: None
+          main._enumerate_lectures = enumerate_history
+          main._drive_lectures = drive_history
+          main._send_email = finish_email
+          main.run()
+          if not expected_ids or sent_ids != expected_ids:
+              phase('incomplete-history')
+              raise RuntimeError('Full completion not confirmed')
+          phase('completed')
+          PY
+            echo 'History processing completed. Check the configured recipient mailbox.'
+          else
+            stage=$(cat "$RUNNER_TEMP/icourse-history-stage" 2>/dev/null || echo initialization)
+            echo "::error::History processing failed during $stage. Sensitive details were omitted from the public log. Check for batches already received before retrying."
+            exit 1
+          fi
